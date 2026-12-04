@@ -1,0 +1,127 @@
+---
+title: "Introduction to BGNBDcov"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Introduction to BGNBDcov}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+has_clvtools <- requireNamespace("CLVTools", quietly = TRUE)
+```
+
+## Overview
+
+`BGNBDcov` implements two closed-form covariate extensions of the BG/NBD
+buy-till-you-die (BTYD) customer-base model in pure, vectorized R:
+
+1. **`bgnbd_ratecov()`** — **Time-varying covariates in the purchase-rate process**
+   (Fader, Hardie, & Huang 2020, Note #40), nesting time-invariant purchase-rate
+   and beta-logistic dropout covariates (Fader & Hardie 2007, Note #19).
+2. **`bgnbd_dropcov()`** — **Transaction-attribute covariates in the dropout process**
+   via a Gamma-cloglog ("G2G/NBD") formulation (Braun, Schweidel, & Stein 2015,
+   *JMR*), nesting time-invariant dropout and purchase-rate covariates.
+
+Both models return standard S3 objects supporting `summary()`, `coef()`,
+`vcov()`, `logLik()`, `AIC()`, `BIC()`, and `predict()`.
+
+---
+
+## 1. Purchase-Rate Covariates: `bgnbd_ratecov()`
+
+Using the `apparelTrans`, `apparelStaticCov`, and `apparelDynCov` datasets from
+`CLVTools`, we can fit a 37-week calibration model with weekly `High.Season`
+plus time-invariant `Gender` and `Channel`:
+
+```{r ratecov-demo, eval = has_clvtools}
+library(BGNBDcov)
+data("apparelTrans", package = "CLVTools")
+data("apparelStaticCov", package = "CLVTools")
+data("apparelDynCov", package = "CLVTools")
+
+# Shared calendar table for High.Season (313 weeks)
+cal_cov <- unique(as.data.frame(apparelDynCov)[, c("Cov.Date", "High.Season")])
+
+fit_rate <- bgnbd_ratecov(
+  transactions = apparelTrans,
+  T_end = 37,
+  trans_cov = cal_cov,
+  trans_formula = ~ High.Season,
+  id_col = "Id",
+  time_col = "Date",
+  period_col = "Cov.Date",
+  time_unit = "week"
+)
+summary(fit_rate)
+```
+
+To forecast `P(alive)` and expected future transactions over the next 20 weeks,
+pass the future covariate path to `predict()`:
+
+```{r ratecov-predict, eval = has_clvtools}
+pred_rate <- predict(
+  fit_rate,
+  horizon = 20,
+  future_cov = cal_cov,
+  period_col = "Cov.Date"
+)
+head(pred_rate)
+```
+
+---
+
+## 2. Transaction-Attribute Dropout Covariates: `bgnbd_dropcov()`
+
+In `bgnbd_dropcov()`, each transaction $k$ carries attributes $z_{ik}$ that
+affect the probability of churning immediately after that transaction via
+$p_{ik} = 1 - \exp(-\theta_i e^{\gamma^\top z_{ik}})$, with
+$\theta_i \sim \text{Gamma}(s, b)$.
+
+Here we illustrate with `log1p(Price)` as a transaction-level attribute on
+`apparelTrans`, combined with time-invariant `Gender` and `Channel`:
+
+```{r dropcov-demo, eval = has_clvtools}
+tx_aug <- as.data.frame(apparelTrans)
+tx_aug$log_price <- as.numeric(scale(log1p(pmax(tx_aug$Price, 0))))
+
+fit_drop <- bgnbd_dropcov(
+  transactions = tx_aug,
+  T_end = 37,
+  drop_formula = ~ log_price + Gender,
+  drop_cov = apparelStaticCov,
+  trans_cov = apparelStaticCov,
+  trans_formula = ~ Gender + Channel,
+  id_col = "Id",
+  time_col = "Date",
+  time_unit = "week"
+)
+summary(fit_drop)
+```
+
+### Forecasting with a Future Covariate Path
+
+`predict.bgnbd_dropcov()` accepts a `future_cov` data frame specifying the
+covariates of future orders $j = 1, 2, \dots$ (either shared across customers or
+customer-specific via `Id`):
+
+```{r dropcov-predict, eval = has_clvtools}
+# Compare two future price scenarios for each customer (holding their Gender fixed)
+fut_low  <- data.frame(Id = fit_drop$prep$id, log_price = -1,
+                       Gender = apparelStaticCov$Gender[match(fit_drop$prep$id, apparelStaticCov$Id)])
+fut_high <- data.frame(Id = fit_drop$prep$id, log_price =  1,
+                       Gender = apparelStaticCov$Gender[match(fit_drop$prep$id, apparelStaticCov$Id)])
+
+p_low  <- predict(fit_drop, horizon = 20, future_cov = fut_low)
+p_high <- predict(fit_drop, horizon = 20, future_cov = fut_high)
+head(data.frame(
+  Id = p_low$Id,
+  p_alive = round(p_low$p_alive, 3),
+  exp_tx_low_price  = round(p_low$expected_tx, 3),
+  exp_tx_high_price = round(p_high$expected_tx, 3)
+))
+```

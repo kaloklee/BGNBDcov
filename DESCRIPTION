@@ -1,0 +1,24 @@
+Package: BGNBDcov
+Title: Covariate Extensions for the BG/NBD Customer-Base Model
+Version: 0.0.1
+Authors@R: person("Author", "Name", email = "author@example.com", role = c("aut", "cre"))
+Description: Implements two closed-form covariate extensions of the BG/NBD
+    buy-till-you-die (BTYD) model: (1) time-varying covariates in the purchase
+    rate process (Fader, Hardie, and Huang 2020) nesting time-invariant
+    covariates (Fader and Hardie 2007), and (2) transaction-attribute covariates
+    in the dropout process via a Gamma-cloglog formulation (Braun, Schweidel,
+    and Stein 2015) nesting time-invariant covariates.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Imports:
+    stats,
+    gsl
+Suggests:
+    testthat (>= 3.0.0),
+    CLVTools,
+    knitr,
+    rmarkdown
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.1
