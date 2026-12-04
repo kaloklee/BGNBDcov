@@ -11,7 +11,7 @@
 #   For t in [0, M]:
 #     C(t) = int_0^t A(u) du = sum_{k=1}^{floor(t)} A(k) + (t - floor(t)) * A(floor(t) + 1)
 #   For a repeat transaction at t_j in (t_0, T]:
-#     period p(t_j) = floor(t_j) + 1  (clamped to M if t_j == M exactly).
+#     period p(t_j) = floor(t_j) + 1  (clamped to M if t_j == M and M is max period).
 
 #' Prepare internal data structure for bgnbd_ratecov()
 #'
@@ -44,7 +44,6 @@
   if (!is.null(trans_cov)) {
     trans_cov <- as.data.frame(trans_cov)
     if (is.null(period_col)) {
-      # Auto-detect common period column names
       cand <- intersect(c("Cov.Date", "period", "Period", "date", "Date", "time", "Time"),
                         names(trans_cov))
       if (length(cand) > 0L) {
@@ -87,7 +86,6 @@
     T_end_scalar <- NULL
   } else if (length(T_end) == 1L) {
     if (t_conv$is_date && is.numeric(T_end)) {
-      # Allow numeric calibration length from origin (like CLVTools estimation.split = 37)
       T_end_scalar <- as.numeric(T_end)
     } else {
       T_end_scalar <- .to_numeric_time(T_end, origin = origin, time_unit = time_unit)$time
@@ -124,11 +122,10 @@
   N <- length(ids)
   cust_idx <- match(tx[[id_col]], ids)
 
-  # Split transaction times by customer (already sorted within customer)
   t_list <- split(tx$.t, cust_idx)
-  t0  <- vapply(t_list, `[`, numeric(1L), 1L)
-  t_x <- vapply(t_list, function(v) v[length(v)], numeric(1L))
-  x   <- vapply(t_list, function(v) length(v) - 1L, integer(1L))
+  t0  <- vapply(t_list, `[`, numeric(1L), 1L, USE.NAMES = FALSE)
+  t_x <- vapply(t_list, function(v) v[length(v)], numeric(1L), USE.NAMES = FALSE)
+  x   <- vapply(t_list, function(v) length(v) - 1L, integer(1L), USE.NAMES = FALSE)
 
   if (!is.null(T_end_scalar)) {
     T_cal <- rep(T_end_scalar, N)
@@ -144,11 +141,14 @@
   # ---- Transaction covariates ----------------------------------------------
   trans_mode <- "none"
   trans_names <- character(0L)
+  trans_schema <- NULL
   Z_trans_static <- NULL
   Z_trans_dyn <- NULL
   S_trans <- NULL
   shared_cal <- FALSE
+  p_min_shared <- p_max_shared <- NULL
   idx_t0 <- frac_t0 <- idx_tx <- frac_tx <- idx_T <- frac_T <- NULL
+  cust_id_dyn <- w_tx <- w_T <- NULL
 
   if (!is.null(trans_cov)) {
     if (is.null(trans_formula)) {
@@ -170,6 +170,7 @@
       }
       Z_trans_static <- .build_design_matrix(trans_cov[m_id, , drop = FALSE],
                                              trans_spec, "trans_cov")
+      trans_schema <- attr(Z_trans_static, "schema")
       trans_names <- colnames(Z_trans_static)
       if (ncol(Z_trans_static) > 0L) {
         trans_mode <- "static"
@@ -203,37 +204,34 @@
         }
         p_min <- trans_cov$.period[1L]
         p_max <- trans_cov$.period[nrow(trans_cov)]
+        p_min_shared <- p_min
+        p_max_shared <- p_max
         if (nrow(trans_cov) != (p_max - p_min + 1L)) {
           stop("Periods in `trans_cov` must be consecutive without gaps.", call. = FALSE)
         }
         Z_trans_dyn <- .build_design_matrix(trans_cov, trans_spec, "trans_cov")
+        trans_schema <- attr(Z_trans_dyn, "schema")
         trans_names <- colnames(Z_trans_dyn)
         K_trans <- ncol(Z_trans_dyn)
 
         if (K_trans > 0L) {
           trans_mode <- "dynamic"
-          # Validate coverage
           if (min(t0) < p_min - 1 - 1e-12 || max(T_cal) > p_max + 1e-12) {
             stop("`trans_cov` periods [", p_min, ", ", p_max,
                  "] do not cover all customer [t0, T_end] intervals.", call. = FALSE)
           }
 
-          # Index helpers for C(t) = cs[idx] + frac * A[idx]
-          # For period p_min..p_max, row r corresponds to period (p_min + r - 1),
-          # covering [p_min + r - 2, p_min + r - 1).
-          # Completed integer periods since (p_min - 1) is floor(t) - (p_min - 1).
           comp_idx <- function(t_vec) {
             f <- floor(t_vec)
             frac <- t_vec - f
-            # Snap tiny floating-point dust near integers
             near_int <- abs(frac) < 1e-12
             frac[near_int] <- 0
             idx <- as.integer(f - (p_min - 1L)) + 1L
             list(idx = idx, frac = frac)
           }
-          i0 <- comp_idx(t0);  idx_t0 <- i0$idx; frac_t0 <- i0$frac
-          ix <- comp_idx(t_x); idx_tx <- ix$idx; frac_tx <- ix$frac
-          iT <- comp_idx(T_cal); idx_T <- iT$idx; frac_T <- iT$frac
+          i0 <- comp_idx(t0);    idx_t0 <- i0$idx; frac_t0 <- i0$frac
+          ix <- comp_idx(t_x);   idx_tx <- ix$idx; frac_tx <- ix$frac
+          iT <- comp_idx(T_cal); idx_T  <- iT$idx; frac_T  <- iT$frac
 
           # Precompute S_trans[i, ] = sum_{j=1}^{x_i} Z[row(p(t_ij)), ]
           S_trans <- matrix(0, nrow = N, ncol = K_trans)
@@ -251,19 +249,21 @@
         # Customer-specific dynamic covariates
         shared_cal <- FALSE
         trans_cov[[id_col]] <- as.character(trans_cov[[id_col]])
-        # Keep only customers present in transactions and active periods [p(t0), p(T_cal)]
         c_ord_all <- match(trans_cov[[id_col]], ids)
         keep_cust <- !is.na(c_ord_all)
         trans_cov <- trans_cov[keep_cust, , drop = FALSE]
         c_ord <- c_ord_all[keep_cust]
 
         p_req_min <- as.integer(floor(t0)) + 1L
-        # If T_cal is an exact integer M, only periods up to M are needed for C(t0, T_cal)
         T_is_int <- abs(T_cal - round(T_cal)) < 1e-12
-        p_req_max <- ifelse(T_is_int, pmax(as.integer(round(T_cal)), p_req_min),
+        p_int_max <- ifelse(T_is_int, pmax(as.integer(round(T_cal)), p_req_min),
                             as.integer(floor(T_cal)) + 1L)
+        # Also include period floor(t_x) + 1 when x > 0 so repeat transactions at
+        # exact integer T_cal match the shared-calendar branch identically
+        p_want_max <- ifelse(x > 0L, pmax(p_int_max, as.integer(floor(t_x)) + 1L), p_int_max)
+
         keep_per <- trans_cov$.period >= p_req_min[c_ord] &
-          trans_cov$.period <= p_req_max[c_ord]
+          trans_cov$.period <= p_want_max[c_ord]
         trans_cov <- trans_cov[keep_per, , drop = FALSE]
         c_ord <- c_ord[keep_per]
 
@@ -272,12 +272,12 @@
         c_ord <- c_ord[ord]
 
         Z_trans_dyn <- .build_design_matrix(trans_cov, trans_spec, "trans_cov")
+        trans_schema <- attr(Z_trans_dyn, "schema")
         trans_names <- colnames(Z_trans_dyn)
         K_trans <- ncol(Z_trans_dyn)
 
         if (K_trans > 0L) {
           trans_mode <- "dynamic"
-          # Determine per-customer row bounds using rle
           rl <- rle(c_ord)
           if (length(rl$values) != N || !all(rl$values == seq_len(N))) {
             stop("Some customers in `transactions` are missing from `trans_cov`.",
@@ -288,7 +288,6 @@
           p_min_i <- trans_cov$.period[row_start]
           p_max_i <- trans_cov$.period[row_end]
 
-          # Verify consecutive periods per customer
           if (any(rl$lengths != (p_max_i - p_min_i + 1L))) {
             stop("Periods in `trans_cov` must be consecutive without gaps or duplicates for every customer.",
                  call. = FALSE)
@@ -298,17 +297,12 @@
                  call. = FALSE)
           }
 
-          comp_idx_cust <- function(t_vec) {
-            f <- floor(t_vec)
-            frac <- t_vec - f
-            near_int <- abs(frac) < 1e-12
-            frac[near_int] <- 0
-            idx <- row_start + as.integer(f - (p_min_i - 1L))
-            list(idx = idx, frac = frac)
-          }
-          i0 <- comp_idx_cust(t0);    idx_t0 <- i0$idx; frac_t0 <- i0$frac
-          ix <- comp_idx_cust(t_x);   idx_tx <- ix$idx; frac_tx <- ix$frac
-          iT <- comp_idx_cust(T_cal); idx_T  <- iT$idx; frac_T  <- iT$frac
+          # Non-negative per-row duration weights in [0, 1] for C(t0, tx) and C(t0, T_cal):
+          # eliminates global cumsum subtraction and any cross-customer precision loss
+          cust_id_dyn <- c_ord
+          p_vec <- as.numeric(trans_cov$.period)
+          w_tx <- pmax(0, pmin(p_vec, t_x[c_ord]) - pmax(p_vec - 1, t0[c_ord]))
+          w_T  <- pmax(0, pmin(p_vec, T_cal[c_ord]) - pmax(p_vec - 1, t0[c_ord]))
 
           # Precompute S_trans[i, ] = sum_{j=1}^{x_i} Z[row(i, p(t_ij)), ]
           S_trans <- matrix(0, nrow = N, ncol = K_trans)
@@ -329,6 +323,7 @@
   # ---- Time-invariant dropout covariates (Note #19) ------------------------
   Z_drop <- matrix(numeric(0), nrow = N, ncol = 0L)
   drop_names <- character(0L)
+  drop_schema <- NULL
   if (!is.null(drop_cov)) {
     drop_cov <- as.data.frame(drop_cov)
     if (!(id_col %in% names(drop_cov))) {
@@ -345,6 +340,7 @@
       drop_formula
     }
     Z_drop <- .build_design_matrix(drop_cov[m_id, , drop = FALSE], drop_spec, "drop_cov")
+    drop_schema <- attr(Z_drop, "schema")
     drop_names <- colnames(Z_drop)
   }
 
@@ -363,29 +359,73 @@
     trans_mode = trans_mode,
     shared_cal = shared_cal,
     trans_names = trans_names,
+    trans_schema = trans_schema,
     Z_trans_static = Z_trans_static,
     Z_trans_dyn = Z_trans_dyn,
     S_trans = S_trans,
+    p_min_shared = p_min_shared,
+    p_max_shared = p_max_shared,
     idx_t0 = idx_t0, frac_t0 = frac_t0,
     idx_tx = idx_tx, frac_tx = frac_tx,
     idx_T  = idx_T,  frac_T  = frac_T,
+    cust_id_dyn = cust_id_dyn,
+    w_tx = w_tx,
+    w_T  = w_T,
     drop_names = drop_names,
+    drop_schema = drop_schema,
     Z_drop = Z_drop
+  )
+}
+
+#' Compute C_tx and C_T for dynamic bgnbd_ratecov without precision loss
+#'
+#' @keywords internal
+.eval_ratecov_dyn_C <- function(prep, A_dyn, eta_dyn = NULL) {
+  if (!isTRUE(prep$shared_cal)) {
+    # Customer-specific: subtraction-free per-customer accumulation via C-level rowsum
+    totals <- rowsum(cbind(prep$w_tx * A_dyn, prep$w_T * A_dyn),
+                     prep$cust_id_dyn, reorder = FALSE)
+    return(list(C_tx = unname(totals[, 1L]), C_T = unname(totals[, 2L])))
+  }
+
+  # Shared calendar: if dynamic range is extreme (> 1e13), use subtraction-free weights
+  extreme_range <- if (!is.null(eta_dyn)) {
+    (max(eta_dyn) - min(eta_dyn)) > 30
+  } else {
+    (max(A_dyn) / pmax(min(A_dyn), 1e-300)) > 1e13
+  }
+  if (extreme_range) {
+    p_seq <- as.numeric(prep$p_min_shared:prep$p_max_shared)
+    C_tx <- vapply(seq_len(prep$N), function(i) {
+      sum(pmax(0, pmin(p_seq, prep$t_x[i]) - pmax(p_seq - 1, prep$t0[i])) * A_dyn)
+    }, numeric(1L))
+    C_T <- vapply(seq_len(prep$N), function(i) {
+      sum(pmax(0, pmin(p_seq, prep$T_cal[i]) - pmax(p_seq - 1, prep$t0[i])) * A_dyn)
+    }, numeric(1L))
+    return(list(C_tx = C_tx, C_T = C_T))
+  }
+
+  cs <- c(0, cumsum(A_dyn))
+  A_pad <- c(A_dyn, 0)
+  val_t0 <- cs[prep$idx_t0] + prep$frac_t0 * A_pad[prep$idx_t0]
+  val_tx <- cs[prep$idx_tx] + prep$frac_tx * A_pad[prep$idx_tx]
+  val_T  <- cs[prep$idx_T]  + prep$frac_T  * A_pad[prep$idx_T]
+  list(
+    C_tx = pmax(val_tx - val_t0, 0),
+    C_T  = pmax(val_T  - val_t0, 0)
   )
 }
 
 #' Individual-level log-likelihood for bgnbd_ratecov()
 #'
 #' Parameter vector layout (unconstrained scale):
-#'   c(log_r, log_alpha, log_a, log_b, beta_trans..., gamma_drop...)
-#' where gamma_drop has length:
-#'   - 2 * K_drop if drop_param == "both" (gamma_a..., gamma_b... per Note #19)
-#'   - K_drop     if drop_param %in% c("a_only", "symmetric")
+#'   `c(log_r, log_alpha, log_a, log_b, beta_trans..., gamma_drop...)`
+#' where `gamma_drop` has length:
+#'   - `2 * K_drop` if `drop_param == "both"` (`gamma_a..., gamma_b...` per Note #19)
+#'   - `K_drop`     if `drop_param %in% c("a_only", "symmetric")`
 #'
 #' @keywords internal
 .bgnbd_ratecov_ll_ind <- function(params, prep, drop_param = "both") {
-  # Guard against float64 precision collapse in lgamma(r + x) - lgamma(r)
-  # when base parameters exceed ~exp(20) (~4.85e8) or underflow below exp(-20)
   if (any(!is.finite(params)) || any(params[1:4] > 20) || any(params[1:4] < -20)) {
     return(rep(-Inf, prep$N))
   }
@@ -417,25 +457,14 @@
       C_T  <- A * prep$T_cal_rel
       sum_log_A <- prep$x * eta
     } else {
-      # Dynamic (time-varying) transaction covariates
       eta_dyn <- as.numeric(prep$Z_trans_dyn %*% beta)
       if (any(!is.finite(eta_dyn)) || max(abs(eta_dyn)) > 500) {
         return(rep(-Inf, prep$N))
       }
       A_dyn <- exp(eta_dyn)
-      cs <- c(0, cumsum(A_dyn))
-      # Guard against accessing A_dyn[length(A_dyn) + 1] when frac == 0 at exact right endpoint
-      A_pad <- c(A_dyn, 0)
-
-      val_t0 <- cs[prep$idx_t0] + prep$frac_t0 * A_pad[prep$idx_t0]
-      val_tx <- cs[prep$idx_tx] + prep$frac_tx * A_pad[prep$idx_tx]
-      val_T  <- cs[prep$idx_T]  + prep$frac_T  * A_pad[prep$idx_T]
-
-      C_tx <- val_tx - val_t0
-      C_T  <- val_T  - val_t0
-      # Numerical guard against tiny negative dust from subtraction when tx == t0
-      C_tx <- pmax(C_tx, 0)
-      C_T  <- pmax(C_T, 0)
+      c_res <- .eval_ratecov_dyn_C(prep, A_dyn, eta_dyn = eta_dyn)
+      C_tx <- c_res$C_tx
+      C_T  <- c_res$C_T
       sum_log_A <- as.numeric(prep$S_trans %*% beta)
     }
   }

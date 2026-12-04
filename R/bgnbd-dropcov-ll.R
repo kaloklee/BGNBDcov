@@ -101,6 +101,8 @@
   x <- as.integer(rl$lengths)  # total orders >= 1 (Braun et al. 2015 convention)
   cust_end <- cumsum(x)
   cust_start <- cust_end - x + 1L
+  cust_id_tx <- rep.int(seq_len(N), times = x)
+  w_prev <- as.numeric(seq_len(nrow(tx)) != cust_end[cust_id_tx])
 
   t1  <- tx$.t[cust_start]
   t_x <- tx$.t[cust_end]
@@ -117,8 +119,10 @@
   # ---- Dropout covariates (transaction-level and/or customer-level static) -
   drop_mode <- "none"
   drop_names <- character(0L)
+  drop_schema <- NULL
   Z_drop_tx <- NULL
   Z_drop_static <- NULL
+  dc_static_cols <- NULL
 
   if (!is.null(drop_cov) || !is.null(drop_formula)) {
     if (!is.null(drop_cov)) {
@@ -132,21 +136,20 @@
         stop("Some customer IDs are missing from `drop_cov`.", call. = FALSE)
       }
       dc_aligned <- dc[m_id, , drop = FALSE]
+      dc_static_cols <- dc_aligned[, setdiff(names(dc_aligned), id_col), drop = FALSE]
     } else {
       dc_aligned <- NULL
     }
 
     if (is.null(drop_formula)) {
-      # Only static drop_cov provided (no transaction-level formula)
       drop_spec <- setdiff(names(dc_aligned), id_col)
       Z_drop_static <- .build_design_matrix(dc_aligned, drop_spec, "drop_cov")
+      drop_schema <- attr(Z_drop_static, "schema")
       drop_names <- colnames(Z_drop_static)
       if (ncol(Z_drop_static) > 0L) {
         drop_mode <- "static"
       }
     } else {
-      # Check if all variables in drop_formula live solely in static drop_cov
-      # or if any live in `transactions`
       if (is.character(drop_formula)) {
         vars_needed <- drop_formula
       } else if (inherits(drop_formula, "formula")) {
@@ -160,26 +163,24 @@
       in_tx <- all(vars_needed %in% names(tx))
 
       if (in_dc && !in_tx) {
-        # Purely static dropout covariates -> fast static path
         Z_drop_static <- .build_design_matrix(dc_aligned, drop_formula, "drop_cov")
+        drop_schema <- attr(Z_drop_static, "schema")
         drop_names <- colnames(Z_drop_static)
         if (ncol(Z_drop_static) > 0L) {
           drop_mode <- "static"
         }
       } else {
-        # Transaction-level (possibly combined with customer-level static columns)
         tx_work <- tx
         if (!is.null(dc_aligned)) {
-          # Expand static columns to transaction rows (without overwriting tx columns)
           extra_cols <- setdiff(names(dc_aligned), c(id_col, names(tx_work)))
           if (length(extra_cols) > 0L) {
-            cust_idx_tx <- rep(seq_len(N), times = x)
             for (col_nm in extra_cols) {
-              tx_work[[col_nm]] <- dc_aligned[[col_nm]][cust_idx_tx]
+              tx_work[[col_nm]] <- dc_aligned[[col_nm]][cust_id_tx]
             }
           }
         }
         Z_drop_tx <- .build_design_matrix(tx_work, drop_formula, "transactions / drop_cov")
+        drop_schema <- attr(Z_drop_tx, "schema")
         drop_names <- colnames(Z_drop_tx)
         if (ncol(Z_drop_tx) > 0L) {
           drop_mode <- "transaction"
@@ -191,6 +192,7 @@
   # ---- Time-invariant transaction-rate covariates (Note #19) ---------------
   Z_trans <- matrix(numeric(0), nrow = N, ncol = 0L)
   trans_names <- character(0L)
+  trans_schema <- NULL
   if (!is.null(trans_cov)) {
     tc <- as.data.frame(trans_cov)
     if (!(id_col %in% names(tc))) {
@@ -207,6 +209,7 @@
       trans_formula
     }
     Z_trans <- .build_design_matrix(tc[m_id, , drop = FALSE], trans_spec, "trans_cov")
+    trans_schema <- attr(Z_trans, "schema")
     trans_names <- colnames(Z_trans)
   }
 
@@ -221,16 +224,42 @@
     T_cal_rel = T_cal - t1,
     cust_start = cust_start,
     cust_end = cust_end,
+    cust_id_tx = cust_id_tx,
+    w_prev = w_prev,
     origin = origin,
     time_unit = time_unit,
     is_date = t_conv$is_date,
     drop_mode = drop_mode,
     drop_names = drop_names,
+    drop_schema = drop_schema,
+    dc_static_cols = dc_static_cols,
     Z_drop_tx = Z_drop_tx,
     Z_drop_static = Z_drop_static,
     trans_names = trans_names,
+    trans_schema = trans_schema,
     Z_trans = Z_trans
   )
+}
+
+#' Compute per-customer B_prev, q_last, and B_x without cross-customer cancellation
+#'
+#' @keywords internal
+.eval_dropcov_B <- function(prep, q_all) {
+  if (!is.null(prep$cust_id_tx) && !is.null(prep$w_prev)) {
+    B_prev <- as.numeric(rowsum(prep$w_prev * q_all, prep$cust_id_tx, reorder = FALSE))
+    q_last <- q_all[prep$cust_end]
+    B_x    <- B_prev + q_last
+    return(list(B_prev = B_prev, q_last = q_last, B_x = B_x))
+  }
+  # Fallback if prep was constructed manually without cust_id_tx / w_prev
+  B_prev <- numeric(prep$N)
+  q_last <- q_all[prep$cust_end]
+  for (i in seq_len(prep$N)) {
+    if (prep$x[i] > 1L) {
+      B_prev[i] <- sum(q_all[prep$cust_start[i]:(prep$cust_end[i] - 1L)])
+    }
+  }
+  list(B_prev = B_prev, q_last = q_last, B_x = B_prev + q_last)
 }
 
 #' Individual-level log-likelihood for bgnbd_dropcov()
@@ -294,32 +323,20 @@
         return(rep(-Inf, prep$N))
       }
       q_all  <- exp(eta_d)
-      cs     <- c(0, cumsum(q_all))
-      B_x    <- cs[prep$cust_end + 1L] - cs[prep$cust_start]
-      q_last <- q_all[prep$cust_end]
-      B_prev <- B_x - q_last
-      # Exact zero for single-transaction customers (x == 1)
-      B_prev[x == 1L] <- 0
-      B_prev <- pmax(B_prev, 0)
+      b_res  <- .eval_dropcov_B(prep, q_all)
+      B_prev <- b_res$B_prev
+      q_last <- b_res$q_last
+      B_x    <- b_res$B_x
     }
   }
 
   # ---- Marginal log-likelihood (Braun et al. 2015, Eq. 3 / Appendix A) -----
-  # Event 1 (alive at T):
-  #   log_t1 = lgamma(r + x - 1) - lgamma(r) + r*log(a)
-  #            - (r + x - 1)*log(a + T - t1) + s*(log(b0) - log(b0 + B_x))
-  # Event 2 (churned after order x):
-  #   log_t2 = lgamma(r + x - 1) - lgamma(r) + r*log(a)
-  #            - (r + x - 1)*log(a + t_x - t1) + s*(log(b0) - log(b0 + B_prev))
-  #            + log(1 - ((b0 + B_prev) / (b0 + B_x))^s)
-  # Using cancellation-free log(-expm1(-s * log1p(q_last / (b0 + B_prev))))!
   log_b0 <- params[4L]
   log_prefix <- lgamma(r + x - 1) - lgamma(r) + r * log_a
 
   log_t1 <- -(r + x - 1) * log(a + prep$T_cal_rel) + s * (log_b0 - log(b0 + B_x))
 
   u <- -s * log1p(q_last / (b0 + B_prev))
-  # -expm1(u) > 0 since u < 0; guard underflow to 0 when u is ~0
   neg_expm1_u <- -expm1(u)
   log_diff <- ifelse(neg_expm1_u > 0, log(neg_expm1_u), -Inf)
 

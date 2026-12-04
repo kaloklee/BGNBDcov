@@ -7,6 +7,10 @@
 .build_design_matrix(df, spec, context = "covariates")
 }
 \description{
-Build a no-intercept covariate design matrix from a formula or column names
+Builds with an intercept internally (\code{~ . + 1}) so factor variables receive
+standard non-collinear treatment contrasts (absorbing the reference level
+into the baseline hazard), then strips \code{(Intercept)} and attaches a \code{schema}
+attribute (\code{terms}, \code{xlevels}, \code{contrasts}) for consistent prediction on
+\code{future_cov}.
 }
 \keyword{internal}

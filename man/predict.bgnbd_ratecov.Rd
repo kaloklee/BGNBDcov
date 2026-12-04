@@ -18,7 +18,7 @@
 \item{object}{A fitted \code{bgnbd_ratecov} object.}
 
 \item{horizon}{Numeric scalar or length-\code{N} vector specifying the forecast
-horizon \eqn{\Delta t > 0} in model time units (e.g., weeks). Required
+horizon \eqn{\Delta t \ge 0} in model time units (e.g., weeks). Required
 unless \code{type = "palive"}.}
 
 \item{future_cov}{Optional \code{data.frame} of dynamic transaction covariates

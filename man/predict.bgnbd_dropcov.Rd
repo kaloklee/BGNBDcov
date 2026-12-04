@@ -10,7 +10,7 @@
   future_cov = NULL,
   type = c("both", "expected_tx", "palive"),
   id_col = "Id",
-  max_k = 1000L,
+  max_k = 5000L,
   tol = 1e-10,
   ...
 )
@@ -19,7 +19,7 @@
 \item{object}{A fitted \code{bgnbd_dropcov} object.}
 
 \item{horizon}{Numeric scalar or length-\code{N} vector specifying the forecast
-horizon \eqn{t^* > 0} in model time units. Required unless
+horizon \eqn{t^* \ge 0} in model time units. Required unless
 \code{type = "palive"}.}
 
 \item{future_cov}{Optional specification of the future dropout covariate
@@ -27,15 +27,17 @@ path for future orders \eqn{j = 1, 2, \dots}:
 \itemize{
 \item \code{NULL} (default): for no-covariate models uses \eqn{\tilde{q}_j = 1};
 for static dropout covariates continues each customer's static
-\eqn{q_i}; for transaction-level covariates uses the mean observed
-\eqn{\bar{q}} across calibration transactions (per-customer if static
-columns were also included).
+\eqn{q_i}; for transaction-level covariates uses each customer's
+empirical mean \eqn{\bar{q}_i = B_{ix} / x_i} across their calibration
+transactions (which preserves any nested time-invariant covariates
+identically).
 \item A \code{data.frame} \strong{without} \code{id_col}: row \eqn{j} gives the
 covariates of the \eqn{j}-th future transaction (shared across all
-customers). A 1-row \code{data.frame} applies the same covariate vector to
-all future transactions (useful for what-if intervention scenarios).
-If the series requires more terms than \code{nrow(future_cov)}, the last
-row is carried forward.
+customers). Any static customer-level columns supplied via \code{drop_cov}
+at fit time and omitted from \code{future_cov} are automatically filled per
+customer. A 1-row \code{data.frame} applies the same scenario to all future
+transactions; if more terms are needed than \code{nrow(future_cov)}, the
+last row is carried forward.
 \item A \code{data.frame} \strong{with} \code{id_col}: customer-specific sequence of
 future transaction covariates (in row order per customer; last row per
 customer is carried forward if more terms are needed).
@@ -46,9 +48,9 @@ customer is carried forward if more terms are needed).
 
 \item{id_col}{Name of customer ID column in \code{future_cov} (default \code{"Id"}).}
 
-\item{max_k}{Maximum number of terms in the series summation (default \code{1000L}).}
+\item{max_k}{Maximum number of terms in the series summation (default \code{5000L}).}
 
-\item{tol}{Convergence tolerance for stopping the series early (default \code{1e-10}).}
+\item{tol}{Convergence tolerance on the remaining infinite tail (default \code{1e-10}).}
 
 \item{...}{Unused.}
 }

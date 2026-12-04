@@ -72,8 +72,17 @@
            "] do not cover all prediction intervals (T_end, T_end + horizon].",
            call. = FALSE)
     }
-    Z_f <- .build_design_matrix(fc, prep$trans_names, "future_cov")
-    A_f <- exp(as.numeric(Z_f %*% beta))
+    Z_f <- .predict_design_matrix(fc, prep$trans_schema, prep$trans_names, "future_cov")
+    eta_f <- as.numeric(Z_f %*% beta)
+    A_f <- exp(eta_f)
+
+    if ((max(eta_f) - min(eta_f)) > 30) {
+      p_seq <- as.numeric(p_min:p_max)
+      return(vapply(seq_len(N), function(i) {
+        sum(pmax(0, pmin(p_seq, T2[i]) - pmax(p_seq - 1, T1[i])) * A_f)
+      }, numeric(1L)))
+    }
+
     cs  <- c(0, cumsum(A_f))
     A_pad <- c(A_f, 0)
 
@@ -121,19 +130,13 @@
            call. = FALSE)
     }
 
-    Z_f <- .build_design_matrix(fc, prep$trans_names, "future_cov")
+    Z_f <- .predict_design_matrix(fc, prep$trans_schema, prep$trans_names, "future_cov")
     A_f <- exp(as.numeric(Z_f %*% beta))
-    cs  <- c(0, cumsum(A_f))
-    A_pad <- c(A_f, 0)
 
-    eval_vec <- function(t_vec) {
-      f <- floor(t_vec)
-      frac <- t_vec - f
-      frac[abs(frac) < 1e-12] <- 0
-      idx <- row_start + as.integer(f - (p_min_i - 1L))
-      cs[idx] + frac * A_pad[idx]
-    }
-    return(pmax(eval_vec(T2) - eval_vec(T1), 0))
+    # Subtraction-free per-customer accumulation via non-negative weights
+    p_vec <- as.numeric(fc$.period)
+    w_fut <- pmax(0, pmin(p_vec, T2[c_ord]) - pmax(p_vec - 1, T1[c_ord]))
+    return(as.numeric(unname(rowsum(w_fut * A_f, c_ord, reorder = FALSE))))
   }
 }
 
@@ -146,7 +149,7 @@
 #'
 #' @param object A fitted `bgnbd_ratecov` object.
 #' @param horizon Numeric scalar or length-`N` vector specifying the forecast
-#'   horizon \eqn{\Delta t > 0} in model time units (e.g., weeks). Required
+#'   horizon \eqn{\Delta t \ge 0} in model time units (e.g., weeks). Required
 #'   unless `type = "palive"`.
 #' @param future_cov Optional `data.frame` of dynamic transaction covariates
 #'   covering `(T_end, T_end + horizon]`. Required when the fitted model uses
@@ -193,14 +196,11 @@ predict.bgnbd_ratecov <- function(object,
       C_tx <- A_static * prep$t_x_rel
       C_T  <- A_static * prep$T_cal_rel
     } else {
-      A_dyn <- exp(as.numeric(prep$Z_trans_dyn %*% beta))
-      cs <- c(0, cumsum(A_dyn))
-      A_pad <- c(A_dyn, 0)
-      val_t0 <- cs[prep$idx_t0] + prep$frac_t0 * A_pad[prep$idx_t0]
-      val_tx <- cs[prep$idx_tx] + prep$frac_tx * A_pad[prep$idx_tx]
-      val_T  <- cs[prep$idx_T]  + prep$frac_T  * A_pad[prep$idx_T]
-      C_tx <- pmax(val_tx - val_t0, 0)
-      C_T  <- pmax(val_T  - val_t0, 0)
+      eta_dyn <- as.numeric(prep$Z_trans_dyn %*% beta)
+      A_dyn <- exp(eta_dyn)
+      c_res <- .eval_ratecov_dyn_C(prep, A_dyn, eta_dyn = eta_dyn)
+      C_tx <- c_res$C_tx
+      C_T  <- c_res$C_T
     }
   }
 
@@ -271,11 +271,11 @@ predict.bgnbd_ratecov <- function(object,
     p_alive * ((a_val + b + x - 1) / (a_val - 1)) * (1 - A_term * B_term)
   }
 
-  # Guard removable singularity at a == 1
-  near_one <- abs(a - 1) < 1e-6
-  if (any(near_one)) {
-    a_hi <- ifelse(near_one, a + 1e-5, a)
-    a_lo <- ifelse(near_one, a - 1e-5, a)
+  # Guard both removable singularities: a == 1 and c = a + b + x - 1 == 0
+  near_pole <- (abs(a - 1) < 1e-6) | (abs(a + b + x - 1) < 1e-6)
+  if (any(near_pole)) {
+    a_hi <- ifelse(near_pole, a + 1e-5, a)
+    a_lo <- ifelse(near_pole, pmax(a - 1e-5, 1e-8), a)
     exp_tx <- 0.5 * (eval_ce(a_hi) + eval_ce(a_lo))
   } else {
     exp_tx <- eval_ce(a)
@@ -323,22 +323,24 @@ predict.bgnbd_ratecov <- function(object,
 #'
 #' @param object A fitted `bgnbd_dropcov` object.
 #' @param horizon Numeric scalar or length-`N` vector specifying the forecast
-#'   horizon \eqn{t^* > 0} in model time units. Required unless
+#'   horizon \eqn{t^* \ge 0} in model time units. Required unless
 #'   `type = "palive"`.
 #' @param future_cov Optional specification of the future dropout covariate
 #'   path for future orders \eqn{j = 1, 2, \dots}:
 #'   \itemize{
 #'     \item `NULL` (default): for no-covariate models uses \eqn{\tilde{q}_j = 1};
 #'       for static dropout covariates continues each customer's static
-#'       \eqn{q_i}; for transaction-level covariates uses the mean observed
-#'       \eqn{\bar{q}} across calibration transactions (per-customer if static
-#'       columns were also included).
+#'       \eqn{q_i}; for transaction-level covariates uses each customer's
+#'       empirical mean \eqn{\bar{q}_i = B_{ix} / x_i} across their calibration
+#'       transactions (which preserves any nested time-invariant covariates
+#'       identically).
 #'     \item A `data.frame` **without** `id_col`: row \eqn{j} gives the
 #'       covariates of the \eqn{j}-th future transaction (shared across all
-#'       customers). A 1-row `data.frame` applies the same covariate vector to
-#'       all future transactions (useful for what-if intervention scenarios).
-#'       If the series requires more terms than `nrow(future_cov)`, the last
-#'       row is carried forward.
+#'       customers). Any static customer-level columns supplied via `drop_cov`
+#'       at fit time and omitted from `future_cov` are automatically filled per
+#'       customer. A 1-row `data.frame` applies the same scenario to all future
+#'       transactions; if more terms are needed than `nrow(future_cov)`, the
+#'       last row is carried forward.
 #'     \item A `data.frame` **with** `id_col`: customer-specific sequence of
 #'       future transaction covariates (in row order per customer; last row per
 #'       customer is carried forward if more terms are needed).
@@ -346,8 +348,8 @@ predict.bgnbd_ratecov <- function(object,
 #' @param type One of `"both"` (default; returns a `data.frame` with `Id`,
 #'   `p_alive`, and `expected_tx`), `"expected_tx"`, or `"palive"`.
 #' @param id_col Name of customer ID column in `future_cov` (default `"Id"`).
-#' @param max_k Maximum number of terms in the series summation (default `1000L`).
-#' @param tol Convergence tolerance for stopping the series early (default `1e-10`).
+#' @param max_k Maximum number of terms in the series summation (default `5000L`).
+#' @param tol Convergence tolerance on the remaining infinite tail (default `1e-10`).
 #' @param ... Unused.
 #'
 #' @return A `data.frame` (if `type = "both"`) or a named numeric vector.
@@ -357,7 +359,7 @@ predict.bgnbd_dropcov <- function(object,
                                   future_cov = NULL,
                                   type = c("both", "expected_tx", "palive"),
                                   id_col = "Id",
-                                  max_k = 1000L,
+                                  max_k = 5000L,
                                   tol = 1e-10,
                                   ...) {
   type <- match.arg(type)
@@ -387,7 +389,7 @@ predict.bgnbd_dropcov <- function(object,
     B_prev <- as.numeric(x - 1L)
     q_last <- rep(1, prep$N)
     B_x    <- as.numeric(x)
-    q_obs_mean <- 1
+    q_obs_mean <- rep(1, prep$N)
   } else {
     g_drop <- params[pos + seq_len(K_drop)]
     if (prep$drop_mode == "static") {
@@ -398,12 +400,12 @@ predict.bgnbd_dropcov <- function(object,
       q_obs_mean <- q_i
     } else {
       q_all  <- exp(as.numeric(prep$Z_drop_tx %*% g_drop))
-      cs     <- c(0, cumsum(q_all))
-      B_x    <- cs[prep$cust_end + 1L] - cs[prep$cust_start]
-      q_last <- q_all[prep$cust_end]
-      B_prev <- pmax(B_x - q_last, 0)
-      B_prev[x == 1L] <- 0
-      q_obs_mean <- mean(q_all)
+      b_res  <- .eval_dropcov_B(prep, q_all)
+      B_prev <- b_res$B_prev
+      q_last <- b_res$q_last
+      B_x    <- b_res$B_x
+      # Per-customer empirical mean preserves static-inside-transaction nesting
+      q_obs_mean <- B_x / x
     }
   }
 
@@ -438,12 +440,36 @@ predict.bgnbd_dropcov <- function(object,
       stop("`future_cov` must be a data.frame.", call. = FALSE)
     }
     fc <- as.data.frame(future_cov)
-    if (!(id_col %in% names(fc))) {
-      # Shared future transaction path (row j = future order j; carry last forward)
-      Z_f <- .build_design_matrix(fc, prep$drop_names, "future_cov")
+    vars_needed <- if (!is.null(prep$drop_schema)) {
+      all.vars(prep$drop_schema$terms)
+    } else {
+      prep$drop_names
+    }
+    missing_in_fc <- setdiff(vars_needed, names(fc))
+    can_fill_static <- !is.null(prep$dc_static_cols) &&
+      length(missing_in_fc) > 0L &&
+      all(missing_in_fc %in% names(prep$dc_static_cols))
+
+    if (!(id_col %in% names(fc)) && !can_fill_static) {
+      # Purely shared future transaction path (row j = future order j)
+      Z_f <- .predict_design_matrix(fc, prep$drop_schema, prep$drop_names, "future_cov")
       q_path <- exp(as.numeric(Z_f %*% g_drop))
       L_path <- length(q_path)
       get_q_j <- function(j) rep(q_path[min(j, L_path)], prep$N)
+    } else if (!(id_col %in% names(fc)) && can_fill_static) {
+      # Shared future transaction attributes + customer-specific static drop_cov
+      L_path <- nrow(fc)
+      rep_tx <- rep.int(seq_len(L_path), times = prep$N)
+      rep_cu <- rep(seq_len(prep$N), each = L_path)
+      fc_exp <- fc[rep_tx, , drop = FALSE]
+      for (col_nm in missing_in_fc) {
+        fc_exp[[col_nm]] <- prep$dc_static_cols[[col_nm]][rep_cu]
+      }
+      Z_f <- .predict_design_matrix(fc_exp, prep$drop_schema, prep$drop_names, "future_cov")
+      q_all_f <- exp(as.numeric(Z_f %*% g_drop))
+      # Matrix L_path x N -> transpose to N x L_path
+      q_mat <- t(matrix(q_all_f, nrow = L_path, ncol = prep$N))
+      get_q_j <- function(j) q_mat[, min(j, L_path)]
     } else {
       # Customer-specific future transaction path
       fc[[id_col]] <- as.character(fc[[id_col]])
@@ -455,23 +481,31 @@ predict.bgnbd_dropcov <- function(object,
       if (length(unique(c_ord)) != prep$N) {
         stop("Some customers are missing from `future_cov`.", call. = FALSE)
       }
-      # Preserve within-customer row order
       ord <- order(c_ord, seq_len(nrow(fc)))
       fc <- fc[ord, , drop = FALSE]
       c_ord <- c_ord[ord]
 
-      Z_f <- .build_design_matrix(fc, prep$drop_names, "future_cov")
+      if (can_fill_static) {
+        for (col_nm in missing_in_fc) {
+          fc[[col_nm]] <- prep$dc_static_cols[[col_nm]][c_ord]
+        }
+      }
+
+      Z_f <- .predict_design_matrix(fc, prep$drop_schema, prep$drop_names, "future_cov")
       q_all_f <- exp(as.numeric(Z_f %*% g_drop))
-      q_split <- split(q_all_f, c_ord)
-      len_i <- vapply(q_split, length, integer(1L))
+
+      rl <- rle(c_ord)
+      len_i <- rl$lengths
       max_len <- max(len_i)
-      # Build N x max_len matrix (carrying last row forward per customer)
+      row_end <- cumsum(len_i)
+      row_start <- row_end - len_i + 1L
+
       q_mat <- matrix(0, nrow = prep$N, ncol = max_len)
       for (i in seq_len(prep$N)) {
-        v <- q_split[[i]]
+        v <- q_all_f[row_start[i]:row_end[i]]
         q_mat[i, seq_along(v)] <- v
-        if (length(v) < max_len) {
-          q_mat[i, (length(v) + 1L):max_len] <- v[length(v)]
+        if (len_i[i] < max_len) {
+          q_mat[i, (len_i[i] + 1L):max_len] <- v[len_i[i]]
         }
       }
       get_q_j <- function(j) q_mat[, min(j, max_len)]
@@ -484,19 +518,36 @@ predict.bgnbd_dropcov <- function(object,
   z_beta <- horizon / (horizon + a + prep$T_cal_rel)
   shape2 <- r + x - 1
   b_post <- b0 + B_x
+  nb_mode <- shape2 * z_beta / pmax(1 - z_beta, 1e-12)
 
   total <- numeric(prep$N)
   B_tilde <- numeric(prep$N)  # B_tilde_0 = 0 for k = 1
+  converged <- all(horizon == 0)
 
-  for (k in seq_len(max_k)) {
-    if (k > 1L) {
-      B_tilde <- B_tilde + get_q_j(k - 1L)
+  if (!converged) {
+    for (k in seq_len(max_k)) {
+      if (k > 1L) {
+        B_tilde <- B_tilde + get_q_j(k - 1L)
+      }
+      surv_k <- exp(s * (log(b_post) - log(b_post + B_tilde)))
+      beta_k <- stats::pbeta(z_beta, shape1 = k, shape2 = shape2)
+      term_k <- surv_k * beta_k
+      total <- total + term_k
+
+      # Geometric tail upper bound once k exceeds the negative-binomial mean
+      if (k > max(nb_mode)) {
+        rem_bound <- term_k / pmax(1 - z_beta, 1e-6)
+        if (max(rem_bound) < tol) {
+          converged <- TRUE
+          break
+        }
+      }
     }
-    surv_k <- exp(s * (log(b_post) - log(b_post + B_tilde)))
-    beta_k <- stats::pbeta(z_beta, shape1 = k, shape2 = shape2)
-    term_k <- surv_k * beta_k
-    total <- total + term_k
-    if (max(term_k) < tol) break
+    if (!converged) {
+      warning("Series in `predict.bgnbd_dropcov()` reached `max_k = ", max_k,
+              "` before meeting `tol = ", tol,
+              "`. Increase `max_k` for extreme horizons.", call. = FALSE)
+    }
   }
 
   exp_tx <- p_alive * total

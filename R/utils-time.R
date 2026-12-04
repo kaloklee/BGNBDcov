@@ -44,6 +44,12 @@
 
 #' Build a no-intercept covariate design matrix from a formula or column names
 #'
+#' Builds with an intercept internally (`~ . + 1`) so factor variables receive
+#' standard non-collinear treatment contrasts (absorbing the reference level
+#' into the baseline hazard), then strips `(Intercept)` and attaches a `schema`
+#' attribute (`terms`, `xlevels`, `contrasts`) for consistent prediction on
+#' `future_cov`.
+#'
 #' @keywords internal
 .build_design_matrix <- function(df, spec, context = "covariates") {
   if (is.null(spec)) {
@@ -58,23 +64,62 @@
     if (length(spec) == 0L) {
       return(matrix(numeric(0), nrow = nrow(df), ncol = 0L))
     }
-    fml <- stats::reformulate(spec, intercept = FALSE)
+    fml <- stats::reformulate(spec, intercept = TRUE)
   } else if (inherits(spec, "formula")) {
-    # Ensure no intercept (proportional hazards / cloglog baseline absorbs intercept)
-    fml <- stats::update(spec, ~ . - 1)
+    fml <- stats::update(spec, ~ . + 1)
   } else {
     stop("Covariate specification for ", context,
          " must be NULL, a character vector of column names, or a one-sided formula.",
          call. = FALSE)
   }
 
-  mf <- stats::model.frame(fml, data = df, na.action = stats::na.fail)
-  mm <- stats::model.matrix(fml, data = mf)
-  # Strip any intercept column if user wrote ~ 1 + x
-  ic <- colnames(mm) == "(Intercept)"
-  if (any(ic)) {
-    mm <- mm[, !ic, drop = FALSE]
+  df_work <- df
+  for (v in intersect(all.vars(fml), names(df_work))) {
+    if (is.character(df_work[[v]])) {
+      df_work[[v]] <- as.factor(df_work[[v]])
+    }
   }
+
+  mf <- stats::model.frame(fml, data = df_work, na.action = stats::na.fail)
+  mt <- stats::delete.response(stats::terms(mf))
+  xlev <- stats::.getXlevels(mt, mf)
+  mm_full <- stats::model.matrix(mt, data = mf)
+  contr <- attr(mm_full, "contrasts")
+
+  ic <- colnames(mm_full) == "(Intercept)"
+  mm <- mm_full[, !ic, drop = FALSE]
+  if (any(!is.finite(mm))) {
+    stop("Non-finite values found in ", context, " design matrix.", call. = FALSE)
+  }
+  attr(mm, "schema") <- list(
+    terms = mt,
+    xlevels = xlev,
+    contrasts = contr,
+    colnames = colnames(mm)
+  )
+  mm
+}
+
+#' Rebuild design matrix on new/future data using a fitted schema
+#'
+#' @keywords internal
+.predict_design_matrix <- function(df, schema = NULL, fallback_names = NULL,
+                                   context = "future_cov") {
+  if (is.null(schema)) {
+    return(.build_design_matrix(df, fallback_names, context))
+  }
+  mt <- schema$terms
+  vars_needed <- all.vars(mt)
+  missing_vars <- setdiff(vars_needed, names(df))
+  if (length(missing_vars) > 0L) {
+    stop("Missing columns in ", context, ": ",
+         paste(missing_vars, collapse = ", "), call. = FALSE)
+  }
+  mf <- stats::model.frame(mt, data = df, na.action = stats::na.fail,
+                           xlev = schema$xlevels)
+  mm_full <- stats::model.matrix(mt, data = mf, contrasts.arg = schema$contrasts)
+  ic <- colnames(mm_full) == "(Intercept)"
+  mm <- mm_full[, !ic, drop = FALSE]
   if (any(!is.finite(mm))) {
     stop("Non-finite values found in ", context, " design matrix.", call. = FALSE)
   }

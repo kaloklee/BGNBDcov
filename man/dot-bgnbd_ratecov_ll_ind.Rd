@@ -8,11 +8,11 @@
 }
 \description{
 Parameter vector layout (unconstrained scale):
-c(log_r, log_alpha, log_a, log_b, beta_trans..., gamma_drop...)
-where gamma_drop has length:
+\code{c(log_r, log_alpha, log_a, log_b, beta_trans..., gamma_drop...)}
+where \code{gamma_drop} has length:
 \itemize{
-\item 2 * K_drop if drop_param == "both" (gamma_a..., gamma_b... per Note #19)
-\item K_drop     if drop_param \%in\% c("a_only", "symmetric")
+\item \code{2 * K_drop} if \code{drop_param == "both"} (\verb{gamma_a..., gamma_b...} per Note #19)
+\item \code{K_drop}     if \code{drop_param \%in\% c("a_only", "symmetric")}
 }
 }
 \keyword{internal}

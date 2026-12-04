@@ -47,7 +47,7 @@
 #'   the natural scale for `(r, alpha, a, b)` followed by covariate coefficients
 #'   (default `c(1, 1, 1, 1, 0, ...)`).
 #' @param method Optimization method passed to [stats::optim()] (default
-#'   `"BFGS"`).
+#'   `"L-BFGS-B"`).
 #' @param control List of control parameters passed to [stats::optim()].
 #' @param hessian Logical; compute numerical Hessian at the MLE for standard
 #'   errors (default `TRUE`).

@@ -81,7 +81,7 @@ the natural scale for \verb{(r, alpha, a, b)} followed by covariate coefficients
 (default \code{c(1, 1, 1, 1, 0, ...)}).}
 
 \item{method}{Optimization method passed to \code{\link[stats:optim]{stats::optim()}} (default
-\code{"BFGS"}).}
+\code{"L-BFGS-B"}).}
 
 \item{control}{List of control parameters passed to \code{\link[stats:optim]{stats::optim()}}.}
 
